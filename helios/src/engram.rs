@@ -10,6 +10,10 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(target_os = "linux")]
+mod shared_resident;
+#[cfg(target_os = "linux")]
+pub(crate) use shared_resident::SharedResident;
 use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
@@ -658,6 +662,7 @@ impl Shared {
         prefetch: bool,
         thp: ThpAdvice,
         progress: Option<&Phase>,
+        #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
     ) -> Result<Arc<Self>> {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -679,6 +684,12 @@ impl Shared {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
+                #[cfg(target_os = "linux")]
+                if let Some(sharing) = sharing {
+                    return reader::Reader::shared_from_files(
+                        files, &table.planes, stats.clone(), thp, progress, sharing,
+                    );
+                }
                 reader::Reader::from_files_with_progress(
                     files,
                     &table.planes,

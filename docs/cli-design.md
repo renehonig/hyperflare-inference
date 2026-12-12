@@ -228,6 +228,26 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   lookahead warming defaults on for disk tables with a row cache and
   `prefetch_buffer` mailboxes (`--no-embedding-table-prefetch` disables;
   `flare_engram_prefetch_rows_loaded_total`, `errors_total`).
+  On Linux with discrete GPUs, `--embedding-table-share-directory PATH` with
+  `--embedding-table-storage ram` shares immutable weight and scale planes
+  across serving processes that load the same signed core from the same
+  source inodes. Use a node-local directory and mount it into participating
+  containers on that node.
+  Use only with a serving UID trusted by all participants. The UID owns the
+  directory with mode `0700` and is checked on both ends of each Unix socket.
+  All processes running as that UID can publish descriptors. Use a short path
+  such as `/run/flare-tables` for Unix sockets.
+  One replica populates each sealed memory file. Every attached replica can
+  pass its descriptor to later starters, including after the first replica
+  exits. The final replica releases the memory. Inactive plane directories
+  and locks can be removed while all replicas are stopped. A loader waits up
+  to five minutes for another process to release a plane population lock.
+  During a mixed-version rollout with publishers that unlink their sockets
+  before releasing the table, keep a responsive publisher for both planes
+  throughout each replacement.
+  Per-process staging, page tables and conservative serving memory budgets
+  remain separate. Allow the first loader's memory cgroup to hold the table.
+  A rolling change to a different core can temporarily hold both tables.
 - **Served names, listener, and mDNS.** Cores embed the recipe's canonical
   name; `--served-model-name` replaces advertised aliases while keeping the
   canonical ID accepted and exposed as `root`. `--host` accepts numeric IPv4 or

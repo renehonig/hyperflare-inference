@@ -165,6 +165,8 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             true,
             crate::os::ThpAdvice::Default,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         assert!(shared.cache_bytes() <= cache_bytes);

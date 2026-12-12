@@ -220,6 +220,9 @@ pub(crate) struct Resident {
     file: File,
     skip: usize,
     nbytes: usize,
+    // Release the table mapping and file before withdrawing its publication.
+    #[cfg(target_os = "linux")]
+    publication: Option<super::shared_resident::Publication>,
 }
 
 #[cfg(unix)]
@@ -385,11 +388,12 @@ impl Resident {
         plane: &Plane,
         thp: ThpAdvice,
         progress: Option<&Phase>,
+        publish: bool,
     ) -> Result<Self> {
         if let [seg] = plane.segments.as_slice() {
-            return Self::load_with_progress(&files[seg.file], plane, thp, progress);
+            return Self::load_with_progress(&files[seg.file], plane, thp, progress, publish);
         }
-        Self::initialize(plane, thp, |address, _, _| {
+        Self::initialize(plane, thp, publish, |address, _, _| {
             let mut destination = 0usize;
             for seg in &plane.segments {
                 let end = destination
@@ -471,7 +475,7 @@ impl Resident {
 
     #[cfg(test)]
     pub(super) fn load(file: &File, plane: &Plane) -> Result<Self> {
-        Self::load_with_progress(file, plane, ThpAdvice::Default, None)
+        Self::load_with_progress(file, plane, ThpAdvice::Default, None, false)
     }
 
     fn load_with_progress(
@@ -479,12 +483,13 @@ impl Resident {
         plane: &Plane,
         thp: ThpAdvice,
         progress: Option<&Phase>,
+        publish: bool,
     ) -> Result<Self> {
         let [seg] = plane.segments.as_slice() else {
             return Err("single-file resident load requires a single-segment plane".into());
         };
         let seg_offset = seg.offset;
-        Self::initialize(plane, thp, |address, extent, required| {
+        Self::initialize(plane, thp, publish, |address, extent, required| {
             let skip = (seg_offset % BLOCK as u64) as usize;
             let offset = seg_offset - skip as u64;
             std::thread::scope(|scope| -> Result<()> {
@@ -534,7 +539,7 @@ impl Resident {
         if plane.resident_skip() != 0 {
             return Err("assembled embedding planes must start at offset zero".into());
         }
-        Self::initialize(plane, ThpAdvice::Default, |address, _, _| {
+        Self::initialize(plane, ThpAdvice::Default, false, |address, _, _| {
             let mut destination = 0usize;
             for (file, offset, nbytes) in segments {
                 let end = destination
@@ -574,10 +579,13 @@ impl Resident {
     fn initialize(
         plane: &Plane,
         thp: ThpAdvice,
+        publish: bool,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
         #[cfg(windows)]
         let _ = thp;
+        #[cfg(not(target_os = "linux"))]
+        let _ = publish;
         let skip = plane.resident_skip();
         let required = skip
             .checked_add(plane.nbytes)
@@ -616,6 +624,13 @@ impl Resident {
         fill(address, extent, required)?;
         #[cfg(target_os = "linux")]
         {
+            if publish {
+                drop(storage);
+                seal_resident_seals(&backing, RESIDENT_SEALS)?;
+                return Self::map_resident_descriptor(backing, plane, |seals| {
+                    seals & RESIDENT_SEALS == RESIDENT_SEALS
+                });
+            }
             // Keep the populated mapping and make it read-only before sealing.
             // Remapping a sealed file would discard every populated page table,
             // requiring a second full populate pass over the resident tables.
@@ -629,6 +644,7 @@ impl Resident {
             }
             seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
             Ok(Self {
+                publication: None,
                 storage,
                 file: backing,
                 skip,
@@ -653,8 +669,18 @@ impl Resident {
 
     #[cfg(unix)]
     pub(super) fn from_shared(file: File, plane: &Plane) -> Result<Self> {
+        Self::map_resident_descriptor(file, plane, has_resident_seals)
+    }
+
+    #[cfg(unix)]
+    fn map_resident_descriptor(
+        file: File,
+        plane: &Plane,
+        required_seals: impl FnOnce(i32) -> bool,
+    ) -> Result<Self> {
+        // SAFETY: File owns the live descriptor and F_GET_SEALS takes no third argument.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 || !has_resident_seals(seals) {
+        if seals < 0 || !required_seals(seals) {
             return Err("resident embedding table must have immutable size and contents".into());
         }
         let skip = plane.resident_skip();
@@ -668,11 +694,47 @@ impl Resident {
             return Err("shared resident embedding table extent differs from its plane".into());
         }
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            publication: None,
             storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
             file,
             skip,
             nbytes: plane.nbytes,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_shared(
+        files: &[Arc<File>],
+        plane: &Plane,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        sharing: &super::SharedResident,
+    ) -> Result<Arc<Self>> {
+        let directory = sharing
+            .plane(files, plane)
+            .map_err(|error| format!("lock shared embedding plane: {error}"))?;
+        let shared = directory
+            .discover()
+            .map_err(|error| format!("find shared embedding plane: {error}"))?;
+        let mut resident = if let Some(file) = shared {
+            let resident = Self::map_resident_descriptor(file, plane, |seals| {
+                seals & RESIDENT_SEALS == RESIDENT_SEALS
+            })?;
+            if let Some(phase) = progress {
+                phase.advance_bytes(plane.resident_bytes()? as u64);
+            }
+            resident
+        } else {
+            Self::load_plane(files, plane, thp, progress, true)?
+        };
+        // Any live mapping can serve the descriptor to a later replica.
+        resident.publication = Some(
+            directory
+                .publish(&resident.file)
+                .map_err(|error| format!("publish shared embedding plane: {error}"))?,
+        );
+        Ok(Arc::new(resident))
     }
 
     #[cfg(unix)]
@@ -1685,11 +1747,11 @@ impl Reader {
         }
         let data = if resident {
             Data::Ram(
-                Arc::new(Resident::load_plane(files, &planes.weights, thp, progress)?),
+                Arc::new(Resident::load_plane(files, &planes.weights, thp, progress, false)?),
                 planes
                     .scales
                     .as_ref()
-                    .map(|plane| Resident::load_plane(files, plane, thp, progress).map(Arc::new))
+                    .map(|plane| Resident::load_plane(files, plane, thp, progress, false).map(Arc::new))
                     .transpose()?,
             )
         } else {
@@ -1698,7 +1760,7 @@ impl Reader {
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
                     disk.resident_scales =
-                        Some(Resident::load_plane(files, scale_plane, thp, progress)?);
+                        Some(Resident::load_plane(files, scale_plane, thp, progress, false)?);
                     stats.resident_scale_bytes.fetch_add(
                         scale_plane.resident_bytes()? as u64,
                         Ordering::Relaxed,
@@ -1718,6 +1780,22 @@ impl Reader {
         };
         Ok(Self { data, stats })
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn shared_from_files(
+        files: &[Arc<File>],
+        planes: &Planes,
+        stats: Arc<Stats>,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        sharing: &super::SharedResident,
+    ) -> Result<Self> {
+        let weights = Resident::load_shared(files, &planes.weights, thp, progress, sharing)?;
+        let scales = planes.scales.as_ref()
+            .map(|plane| Resident::load_shared(files, plane, thp, progress, sharing))
+            .transpose()?;
+        Ok(Self::resident(weights, scales, stats))
+    }
+
     #[cfg(unix)]
     pub(super) fn resident(
         weights: Arc<Resident>,
@@ -1820,6 +1898,233 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod shared_process {
+        use super::*;
+        use std::{
+            io::Read,
+            os::unix::{
+                fs::{DirBuilderExt, MetadataExt},
+                net::UnixListener,
+            },
+            process::{Child, Command, Stdio},
+            time::{Duration, Instant, SystemTime},
+        };
+
+        // These variables select a child test harness role. Serving never reads them.
+        const CHILD_DIRECTORY: &str = "FLARE_TEST_SHARED_EMBEDDING_DIRECTORY";
+        const CHILD_ID: &str = "FLARE_TEST_SHARED_EMBEDDING_CHILD";
+        const TIMEOUT: Duration = Duration::from_secs(15);
+
+        struct Fixture {
+            path: std::path::PathBuf,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let timestamp = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let path =
+                    Path::new("/tmp").join(format!("fl-{:x}-{timestamp:x}", std::process::id()));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
+                let mut bytes = vec![42; 2 * BLOCK];
+                bytes[BLOCK..].fill(17);
+                std::fs::write(path.join("core"), bytes).unwrap();
+                Self { path }
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn inputs(path: &Path) -> (Vec<Arc<File>>, Planes, super::super::super::SharedResident) {
+            let files = vec![Arc::new(File::open(path.join("core")).unwrap())];
+            let planes = Planes::two(
+                Plane::single(0, 0, 32, 8),
+                Plane::single(0, BLOCK as u64, 16, 4),
+            );
+            let sharing = super::super::super::SharedResident::new(path, [37; 32]).unwrap();
+            (files, planes, sharing)
+        }
+
+        fn load(path: &Path) -> (Reader, String) {
+            let (files, planes, sharing) = inputs(path);
+            let mut reader = Reader::shared_from_files(
+                &files,
+                &planes,
+                Arc::default(),
+                ThpAdvice::Default,
+                None,
+                &sharing,
+            )
+            .unwrap();
+            let mut bytes = [0; 24];
+            reader.gather(&planes, &[0, 2], &mut bytes).unwrap();
+            assert_eq!(&bytes[..16], &[42; 16]);
+            assert_eq!(&bytes[16..], &[17; 8]);
+            let Data::Ram(weights, Some(scales)) = &reader.data else {
+                panic!("expected resident weight and scale planes");
+            };
+            let identity = [weights, scales].map(|plane| {
+                let metadata = plane.file.metadata().unwrap();
+                (metadata.dev(), metadata.ino())
+            });
+            assert_ne!(identity[0], identity[1]);
+            (reader, format!("{identity:?}"))
+        }
+
+        fn start(path: &Path, id: &str) -> Child {
+            let name = concat!(
+                module_path!(),
+                "::independent_replicas_share_after_publisher_exit"
+            )
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .unwrap();
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD_DIRECTORY, path)
+                .env(CHILD_ID, id)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        fn ready(path: &Path, id: &str, child: &mut Child) -> String {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                match std::fs::read_to_string(path.join(id)) {
+                    Ok(identity) => return identity,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read replica result: {error}"),
+                }
+                assert!(child.try_wait().unwrap().is_none(), "replica {id} exited");
+                assert!(Instant::now() < deadline, "replica {id} did not attach");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn independent_replicas_share_after_publisher_exit() {
+            if let Some(path) = std::env::var_os(CHILD_DIRECTORY) {
+                let path = Path::new(&path);
+                let id = std::env::var(CHILD_ID).unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                while !path.join("start").exists() {
+                    assert!(Instant::now() < deadline, "missing replica start signal");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let (reader, identity) = load(path);
+                let result = path.join(format!("{id}.tmp"));
+                std::fs::write(&result, identity).unwrap();
+                std::fs::rename(result, path.join(id)).unwrap();
+                let _ = std::io::stdin().read(&mut [0]);
+                drop(reader);
+                return;
+            }
+
+            let fixture = Fixture::new();
+            let mut first = start(&fixture.path, "first");
+            std::fs::write(fixture.path.join("start"), []).unwrap();
+            let identity = ready(&fixture.path, "first", &mut first);
+            let mut second = start(&fixture.path, "second");
+            assert_eq!(identity, ready(&fixture.path, "second", &mut second));
+
+            first.kill().unwrap();
+            assert!(!first.wait().unwrap().success());
+            let mut replacement = start(&fixture.path, "replacement");
+            assert_eq!(
+                identity,
+                ready(&fixture.path, "replacement", &mut replacement)
+            );
+            assert!(second.try_wait().unwrap().is_none());
+            drop(replacement.stdin.take());
+            assert!(replacement.wait().unwrap().success());
+            drop(second.stdin.take());
+            assert!(second.wait().unwrap().success());
+        }
+
+        #[test]
+        fn concurrent_cold_replicas_share_both_planes() {
+            let fixture = Fixture::new();
+            let mut first = start(&fixture.path, "first");
+            let mut second = start(&fixture.path, "second");
+            std::fs::write(fixture.path.join("start"), []).unwrap();
+            let identity = ready(&fixture.path, "first", &mut first);
+            assert_eq!(identity, ready(&fixture.path, "second", &mut second));
+
+            drop(first.stdin.take());
+            drop(second.stdin.take());
+            assert!(first.wait().unwrap().success());
+            assert!(second.wait().unwrap().success());
+        }
+
+        #[test]
+        fn stalled_peer_allows_reuse_but_never_a_duplicate_table() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights).unwrap();
+            // The unresponsive socket sorts before real publishers.
+            let stalled = UnixListener::bind(directory.path().join("0.sock")).unwrap();
+            assert!(matches!(directory.discover(), Err(error) if
+                matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
+            drop(directory);
+            drop(stalled);
+
+            let (owner, identity) = load(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights).unwrap();
+            let stalled = UnixListener::bind(directory.path().join("0.sock")).unwrap();
+            drop(directory);
+            let (_follower, follower_identity) = load(&fixture.path);
+            assert_eq!(follower_identity, identity);
+            drop((stalled, owner));
+        }
+
+        #[test]
+        fn peer_exit_during_descriptor_exchange_allows_population() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights).unwrap();
+            let path = directory.path().join("departing.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    drop(listener);
+                    drop(stream);
+                });
+                assert!(directory.discover().unwrap().is_none());
+            });
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn unsealed_published_plane_is_rejected() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights).unwrap();
+            let _bad_publication = directory.publish(&files[0]).unwrap();
+            drop(directory);
+            let result = Reader::shared_from_files(
+                &files,
+                &planes,
+                Arc::default(),
+                ThpAdvice::Default,
+                None,
+                &sharing,
+            );
+            assert!(matches!(result, Err(error) if
+                error.to_string().contains("immutable size and contents")));
+        }
+    }
+
     use super::*;
     use std::fs::OpenOptions;
 

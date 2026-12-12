@@ -64,6 +64,8 @@ struct LoadCatalog {
     roce: Vec<Option<RoceSpec>>,
     peer_memory: Vec<protobuf::wire::PeerMemory>,
     engram: Option<protobuf::wire::Engram>,
+    #[cfg(target_os = "linux")]
+    embedding_table_sharing: Option<crate::engram::SharedResident>,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -486,6 +488,22 @@ impl NativeModel {
         agree: &mut dyn CacheAgreement,
     ) -> Result<Self> {
         authorized.require_loadable()?;
+        if options.embedding_table_share_directory.is_some()
+            && options.embedding_table_storage != Some(crate::engram::Storage::Ram)
+        {
+            return Err(invalid("shared embedding tables require RAM table storage"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if options.embedding_table_share_directory.is_some() {
+            return Err(invalid("shared resident embedding tables require Linux"));
+        }
+        #[cfg(target_os = "linux")]
+        let embedding_table_sharing = options
+            .embedding_table_share_directory
+            .as_deref()
+            .map(|path| crate::engram::SharedResident::new(path, authorized.envelope_digest()))
+            .transpose()
+            .map_err(|error| invalid(format!("open shared embedding directory: {error}")))?;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
@@ -633,6 +651,8 @@ impl NativeModel {
             roce,
             peer_memory: descriptor.peer_memory,
             engram: descriptor.engram,
+            #[cfg(target_os = "linux")]
+            embedding_table_sharing,
         };
         let mut active = prepared_active;
         loop {
@@ -884,6 +904,8 @@ impl NativeModel {
             roce,
             peer_memory,
             engram: tables,
+            #[cfg(target_os = "linux")]
+            embedding_table_sharing,
         } = catalog;
         let files = &*files;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
@@ -925,6 +947,11 @@ impl NativeModel {
             .flat_map(|(index, _)| &index.tables)
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
+        if options.embedding_table_share_directory.is_some() && engram.is_empty() {
+            return Err(invalid(
+                "shared resident embedding tables require an embedding table catalog",
+            ));
+        }
         let mut engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
                 .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
@@ -1161,6 +1188,11 @@ impl NativeModel {
                     *device,
                     reserve_codec_partition,
                 )?);
+            }
+            if options.embedding_table_share_directory.is_some()
+                && model.ranks.iter().any(|rank| rank.integrated)
+            {
+                return Err(invalid("shared resident embedding tables require discrete GPUs"));
             }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
             for (owner, rank) in model.ranks.iter_mut().enumerate() {
@@ -1425,6 +1457,8 @@ impl NativeModel {
                     let direct_files = &direct_files;
                     let embedding_workers = options.embedding_workers();
                     let phase_ref = &phase;
+                    #[cfg(target_os = "linux")]
+                    let sharing = embedding_table_sharing.as_ref();
                     thread::scope(|scope| -> Result<()> {
                         let mut handles = Vec::with_capacity(groups.len());
                         for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
@@ -1449,6 +1483,8 @@ impl NativeModel {
                                             embedding_table_prefetch,
                                             embedding_thp,
                                             Some(phase_ref),
+                                            #[cfg(target_os = "linux")]
+                                            sharing,
                                         )
                                         .map(|shared| (ranks, shared))
                                     })
@@ -1485,6 +1521,9 @@ impl NativeModel {
                             "disk weights, RAM scales"
                         }
                         crate::engram::Storage::Disk => "disk",
+                        crate::engram::Storage::Ram if options.embedding_table_share_directory.is_some() => {
+                            "shared RAM"
+                        }
                         crate::engram::Storage::Ram => "RAM",
                     };
                     let cache_bytes: u64 = model

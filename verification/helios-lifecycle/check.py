@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -38,7 +39,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
            "KV_MIGRATION_EDGE ", 10)]
-MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
+MODELS = [check[0] for check in CHECKS] + ["RankDispatch", "SharedResident"]
 
 
 def emit(lines):
@@ -340,6 +341,12 @@ def main():
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
         ]
+        if sys.platform == "linux":
+            aux_tests += [
+                "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
+                "engram::reader::tests::shared_process::concurrent_cold_replicas_share_both_planes",
+                "engram::reader::tests::shared_process::stalled_peer_allows_reuse_but_never_a_duplicate_table",
+            ]
         def run_aux(test):
             output = run([str(test_bin), test, "--exact"])
             if "1 passed; 0 failed" not in output:
@@ -350,6 +357,7 @@ def main():
                 future.result()
         if args.mutations:
             model_mutations = [
+                ("SharedResident", "before.endpoints = {}", "TRUE", "SingleGeneration"),
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
                 ("Lifecycle",

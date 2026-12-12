@@ -25,6 +25,8 @@ pub struct LoadOptions {
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
+    /// Private Linux directory for sharing resident planes with replicas of the same core.
+    pub embedding_table_share_directory: Option<std::path::PathBuf>,
     /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
     pub embedding_table_cache_bytes: Option<u64>,
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.

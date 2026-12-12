@@ -1177,6 +1177,10 @@ pub struct ServingOptions {
             .map(|value| if value == "disk" { Storage::Disk } else { Storage::Ram }))]
     pub embedding_table_storage: Option<Storage>,
 
+    /// Private Linux directory shared by discrete-GPU replicas using the same core and RAM tables.
+    #[arg(long, value_name = "PATH", requires = "embedding_table_storage", help_heading = "Serving options")]
+    pub embedding_table_share_directory: Option<PathBuf>,
+
     /// Per-host RAM budget for disk-backed embedding rows, including index, counters and miss
     /// workspace; 0 disables [default: 4GiB on discrete GPUs, 1GiB on unified-memory GPUs].
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Serving options")]
@@ -1449,6 +1453,12 @@ impl ServingOptions {
                 .into(),
             ]);
         }
+        if let Some(path) = &self.embedding_table_share_directory {
+            options.extend([
+                "--embedding-table-share-directory".into(),
+                path.to_string_lossy().into_owned(),
+            ]);
+        }
         if let Some(workers) = self.embedding_table_workers {
             options.extend(["--embedding-table-workers".into(), workers.to_string()]);
         }
@@ -1510,6 +1520,7 @@ impl ServingOptions {
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
             embedding_table_storage: self.embedding_table_storage,
+            embedding_table_share_directory: self.embedding_table_share_directory.clone(),
             embedding_table_cache_bytes: self.embedding_table_cache_size,
             embedding_table_resident_scales: if self.embedding_table_resident_scales {
                 Some(true)
@@ -1992,6 +2003,8 @@ mod tests {
             "--mtp-draft-tokens=0",
             "--embedding-table-storage",
             "ram",
+            "--embedding-table-share-directory",
+            "/run/flare-tables",
             "--prefix-cache-memory",
             "1.5GiB",
             "--prefix-cache-disk",
@@ -2005,6 +2018,10 @@ mod tests {
         let options = args.load_options();
         assert_eq!(options.device_labels, Some(vec![2, 0]));
         assert_eq!(options.embedding_table_storage, Some(Storage::Ram));
+        assert_eq!(
+            options.embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/flare-tables")),
+        );
         assert_eq!(options.max_concurrency, Some(3));
         assert_eq!(options.mtp_draft_tokens, Some(0));
         assert_eq!(
@@ -2018,6 +2035,21 @@ mod tests {
                 max_age: std::time::Duration::ZERO,
                 pool: None,
             }
+        );
+    }
+
+    #[test]
+    fn shared_embedding_directory_requires_explicit_storage() {
+        let result = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-share-directory",
+            "/run/flare-tables",
+        ]);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(clap::error::ErrorKind::MissingRequiredArgument),
         );
     }
 
